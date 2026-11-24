@@ -20,11 +20,14 @@ from dataclasses import dataclass
 MAX_CAPACITY = 1_000_000
 MAX_INPUTS = 64
 MAX_OPS = 500
+MAX_DUMPS = 500
 MAX_TENSOR_LEN = 4096
 MAX_TOTAL_INPUT_ELEMENTS = MAX_INPUTS * MAX_TENSOR_LEN
 
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 INPUT_LINE_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*[:=]\s*(.*)$")
+# One float32 rendered as its 32-bit pattern: exactly eight hex digits.
+HEX32_RE = re.compile(r"^[0-9A-Fa-f]{8}$")
 OP_LINE_RE = re.compile(
     r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)$"
 )
@@ -76,6 +79,19 @@ class TensorSpec:
 
 
 @dataclass(frozen=True)
+class DumpSpec:
+    """A device-side dump for one op result: 8-hex-digit float32 bit patterns."""
+
+    name: str
+    bits: tuple[str, ...]
+    line: int = 0
+
+    @property
+    def length(self) -> int:
+        return len(self.bits)
+
+
+@dataclass(frozen=True)
 class Op:
     name: str
     kind: str
@@ -93,6 +109,7 @@ class Plan:
     ops: tuple[Op, ...]
     outputs: tuple[str, ...]
     warnings: tuple[str, ...] = ()
+    dumps: tuple[DumpSpec, ...] = ()
 
 
 def _text(payload: dict, key: str) -> str:
@@ -304,6 +321,61 @@ def _parse_outputs(
     return tuple(outputs)
 
 
+def _parse_dumps(
+    text: str, op_names: set[str], known: dict[str, int], errors: list[str]
+) -> list[DumpSpec]:
+    """Parse device dumps: one op result per line, ``name: hex hex ...``.
+
+    Every element is an 8-hex-digit float32 bit pattern and the element count
+    must match the tensor length known statically from the plan.
+    """
+    specs: list[DumpSpec] = []
+    seen: set[str] = set()
+    for lineno, line in _logical_lines(text):
+        if len(specs) >= MAX_DUMPS:
+            errors.append(f"设备转储过多（上限 {MAX_DUMPS} 个结果）")
+            break
+        match = INPUT_LINE_RE.match(line)
+        if not match:
+            errors.append(
+                f"转储第 {lineno} 行格式应为“结果名: 8位十六进制 …”，收到 {line!r}"
+            )
+            continue
+        name, body = match.group(1), match.group(2).strip()
+        if name not in op_names:
+            errors.append(
+                f"转储第 {lineno} 行：{name} 不是算子结果名"
+                "（只能粘贴本计划中算子产生的结果，输入张量不支持转储核对）"
+            )
+            continue
+        if name in seen:
+            errors.append(f"转储第 {lineno} 行：结果 {name} 的转储重复")
+            continue
+        tokens = [tok for tok in SPLIT_RE.split(body) if tok]
+        if not tokens:
+            errors.append(f"转储第 {lineno} 行：{name} 至少需要一个十六进制元素")
+            continue
+        bad = next((tok for tok in tokens if not HEX32_RE.match(tok)), None)
+        if bad is not None:
+            errors.append(
+                f"转储第 {lineno} 行：{name} 中的 {bad!r} 不是 8 位十六进制"
+                " float32 位模式（例如 3f800000）"
+            )
+            continue
+        expected = known[name]
+        if len(tokens) != expected:
+            errors.append(
+                f"转储第 {lineno} 行：{name} 的元素数 {len(tokens)} 与张量长度 "
+                f"{expected} 不一致"
+            )
+            continue
+        seen.add(name)
+        specs.append(
+            DumpSpec(name=name, bits=tuple(tok.lower() for tok in tokens), line=lineno)
+        )
+    return specs
+
+
 def _collect_warnings(
     inputs: list[TensorSpec], ops: list[Op], outputs: tuple[str, ...]
 ) -> tuple[str, ...]:
@@ -328,10 +400,12 @@ def parse_plan(payload: dict) -> Plan:
     inputs_text = _text(payload, "inputs")
     ops_text = _text(payload, "ops")
     outputs_text = _text(payload, "outputs")
+    dumps_text = _text(payload, "dumps")
     inputs = _parse_inputs(inputs_text, errors)
     lengths = {spec.name: spec.length for spec in inputs}
     ops, known = _parse_ops(ops_text, lengths, errors)
     outputs = _parse_outputs(outputs_text, known, errors)
+    dumps = _parse_dumps(dumps_text, {op.name for op in ops}, known, errors)
     if errors:
         raise ValidationError(errors)
     assert capacity is not None
@@ -345,4 +419,5 @@ def parse_plan(payload: dict) -> Plan:
         ops=tuple(ops),
         outputs=outputs,
         warnings=warnings,
+        dumps=tuple(dumps),
     )

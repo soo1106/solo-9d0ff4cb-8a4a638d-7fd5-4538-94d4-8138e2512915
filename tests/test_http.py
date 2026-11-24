@@ -140,3 +140,83 @@ def test_api_insufficient_capacity_is_a_200_report(client):
     assert body["ok"] is False
     assert body["failure"]["needed"] == 2
     assert body["failure"]["step"] == 3
+
+
+def test_api_accepts_device_dump_and_reports_first_bit_difference(client):
+    response = client.post(
+        "/api/run",
+        json={
+            "capacity": "12",
+            "inputs": "x: 1, -2, 3, -4",
+            "ops": "v = slice(x, 1, 4)\nr = relu(v)",
+            "outputs": "r",
+            # v matches; the second word of r differs by one bit.
+            "dumps": "v: c0000000 40400000 c0800000\nr: 00000000 40400001 00000000",
+        },
+    )
+    assert response.status_code == 200
+    report = response.get_json()["diff_check"]
+    assert report["verdict"] == "mismatch"
+    assert report["first_diff"] == {
+        "name": "r",
+        "step": 3,
+        "index": 1,
+        "simulated": "40400000",
+        "device": "40400001",
+        "simulated_value": "3",
+        "device_value": "3.0000002",
+    }
+    assert [item["name"] for item in report["results"]] == ["v", "r"]
+
+
+def test_api_matching_dump_reports_consistent_verdict(client):
+    response = client.post(
+        "/api/run",
+        json={
+            "capacity": "8",
+            "inputs": "a: 1, 2",
+            "ops": "b = relu(a)",
+            "outputs": "b",
+            "dumps": "b: 3f800000 40000000",
+        },
+    )
+    assert response.status_code == 200
+    report = response.get_json()["diff_check"]
+    assert report["verdict"] == "match"
+    assert report["not_executed"] == 0
+    assert report["first_diff"] is None
+
+
+def test_api_rejects_malformed_dump_with_400(client):
+    response = client.post(
+        "/api/run",
+        json={
+            "capacity": "8",
+            "inputs": "a: 1, 2",
+            "ops": "b = relu(a)",
+            "outputs": "b",
+            "dumps": "b: 3f800000 nope",
+        },
+    )
+    assert response.status_code == 400
+    assert any("8 位十六进制" in msg for msg in response.get_json()["errors"])
+
+
+def test_api_dump_without_failure_marks_unproduced_result_not_executed(client):
+    response = client.post(
+        "/api/run",
+        json={
+            "capacity": "14",
+            "inputs": "a: 1, 2, 3, 4\nb: 10, 20, 30, 40",
+            "ops": "p = relu(a)\nc = add(a, b)",
+            "outputs": "p, c",
+            "dumps": "p: 3f800000 40000000 40400000 40800000\n"
+            "c: 41300000 41b00000 42040000 42300000",
+        },
+    )
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["ok"] is False
+    by_name = {item["name"]: item for item in body["diff_check"]["results"]}
+    assert by_name["p"]["status"] == "match"
+    assert by_name["c"]["status"] == "not_executed"

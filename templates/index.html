@@ -58,11 +58,22 @@
           <p class="field-help">逗号分隔。指定输出会一直驻留到执行结束，最后再统一回收。</p>
         </div>
 
+        <div class="field">
+          <label for="dumps">设备转储核对 <span class="tag">可选 · 8 位十六进制</span></label>
+          <textarea id="dumps" spellcheck="false" rows="5" autocomplete="off"
+            placeholder="r: 00000000 40400000 00000000"></textarea>
+          <p class="field-help">
+            每行一个算子结果：<code>结果名: 位模式 …</code>，每个元素是 8 位十六进制 float32
+            位模式，元素数须与张量长度一致；按算子执行顺序核对，留空则不核对。
+          </p>
+        </div>
+
         <div class="presets">
           <span class="presets-label">示例</span>
           <button type="button" class="chip" data-preset="fragmentation">空闲区分散 → 整理</button>
           <button type="button" class="chip" data-preset="slice">保留切片视图</button>
           <button type="button" class="chip" data-preset="full">容量不足</button>
+          <button type="button" class="chip" data-preset="diff">设备转储核对</button>
         </div>
 
         <div class="actions">
@@ -103,6 +114,14 @@
           <div id="failure-block" class="block" hidden>
             <div class="block-head"><h3>失败位置</h3></div>
             <div id="failure" class="failure"></div>
+          </div>
+
+          <div id="diff-block" class="block" hidden>
+            <div class="block-head">
+              <h3>设备转储核对</h3>
+              <span class="hint">按算子执行顺序逐位比较 float32 位模式</span>
+            </div>
+            <div id="diff" class="diff"></div>
           </div>
 
           <div id="output-block" class="block">

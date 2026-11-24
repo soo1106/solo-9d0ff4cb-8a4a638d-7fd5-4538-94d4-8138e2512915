@@ -47,6 +47,35 @@ def _round_f32(value: float) -> float:
         return math.copysign(math.inf, value)
 
 
+def f32_hex(value: float) -> str:
+    """Return the 8-hex-digit bit pattern of a float32 value."""
+    return f"{struct.unpack('<I', struct.pack('<f', value))[0]:08x}"
+
+
+def hex_to_f32(bits: str) -> float:
+    """Decode one 8-hex-digit float32 bit pattern back to a Python float."""
+    return struct.unpack("<f", struct.pack("<I", int(bits, 16)))[0]
+
+
+def check_tensor_dump(words: memoryview, bits: tuple[str, ...]) -> dict | None:
+    """Compare a simulated tensor against a device dump, one word at a time.
+
+    ``words`` is a uint32 ``memoryview`` over the same fixed buffer (no copy).
+    Only one machine word is formatted per iteration, so the scratch space is
+    O(1) and does not grow with the tensor length.  The first differing
+    element is returned, or ``None`` when every bit pattern matches.
+    """
+    for index, device_bits in enumerate(bits):
+        simulated = f"{words[index]:08x}"
+        if simulated != device_bits:
+            return {
+                "index": index,
+                "simulated": simulated,
+                "device": device_bits,
+            }
+    return None
+
+
 @dataclass
 class Storage:
     sid: int
@@ -256,6 +285,12 @@ class Executor:
         self.output_set = set(plan.outputs)
         self.color_seq = 0
         self.current_action: dict | None = None
+        # Device-dump verification state. The word view aliases the same fixed
+        # buffer (no extra allocation per tensor); check space stays O(1).
+        self.dump_specs = {spec.name: spec for spec in plan.dumps}
+        self.word_view = memoryview(self.alloc.buffer).cast("B").cast("I")
+        self.diff_results: list[dict] = []
+        self.first_diff: dict | None = None
 
     # -- helpers ------------------------------------------------------------
     def _new_color(self) -> int:
@@ -282,6 +317,7 @@ class Executor:
         freed: list[dict] | None = None,
         view: dict | None = None,
         compaction: dict | None = None,
+        diff: dict | None = None,
     ) -> None:
         self.steps.append(
             {
@@ -294,12 +330,56 @@ class Executor:
                 "freed": freed or [],
                 "view": view,
                 "compaction": compaction,
+                "diff": diff,
                 "occupancy": self.alloc.occupied,
                 "percent": round(100.0 * self.alloc.occupied / self.plan.capacity, 2),
                 "free": self.alloc.total_free(),
                 "largest_free": self.alloc.largest_free(),
             }
         )
+
+    def _check_dump(self, name: str, handle: TensorHandle) -> dict | None:
+        """Verify one freshly produced op result against its device dump.
+
+        Runs before any reference-count release, so a result that is reclaimed
+        immediately is still checkable.  The word view aliases the fixed buffer
+        and only one word is materialised per iteration (O(1) scratch space).
+        """
+        spec = self.dump_specs.get(name)
+        if spec is None:
+            return None
+        step_no = len(self.steps) + 1
+        start = handle.storage.offset + handle.offset
+        mismatch = check_tensor_dump(
+            self.word_view[start : start + handle.length], spec.bits
+        )
+        if mismatch is None:
+            record = {
+                "name": name,
+                "step": step_no,
+                "status": "match",
+                "length": handle.length,
+            }
+        else:
+            record = {
+                "name": name,
+                "step": step_no,
+                "status": "mismatch",
+                "length": handle.length,
+                "first_diff": mismatch,
+            }
+            if self.first_diff is None:
+                self.first_diff = {
+                    "name": name,
+                    "step": step_no,
+                    "index": mismatch["index"],
+                    "simulated": mismatch["simulated"],
+                    "device": mismatch["device"],
+                    "simulated_value": fmt_value(hex_to_f32(mismatch["simulated"])),
+                    "device_value": fmt_value(hex_to_f32(mismatch["device"])),
+                }
+        self.diff_results.append(record)
+        return record
 
     def _release(self, name: str) -> dict | None:
         handle = self.handles.get(name)
@@ -419,6 +499,9 @@ class Executor:
             "storage": source.storage.sid,
             "offset": source.storage.offset + view.offset,
         }
+        # Check the view's elements before any release: an immediately
+        # reclaimed slice must still be verifiable against its device dump.
+        diff = self._check_dump(op.name, view)
         freed = []
         task = self._release_if_done(source.name, index)
         if task:
@@ -446,6 +529,7 @@ class Executor:
                 "slice_of": source.name,
             },
             freed=freed,
+            diff=diff,
         )
 
     def _run_elementwise(self, index: int, op, action: dict) -> None:
@@ -477,6 +561,9 @@ class Executor:
             detail = "逐项 ReLU（max(0, x)），结果为独立的连续空间"
         self._store(handle, values)
         self.handles[op.name] = handle
+        # Verify against the device dump before the result (or its operands)
+        # is released, so even a one-shot intermediate can be checked.
+        diff = self._check_dump(op.name, handle)
         freed = []
         for operand in dict.fromkeys(op.operands):
             task = self._release_if_done(operand, index)
@@ -496,6 +583,7 @@ class Executor:
             ],
             freed=freed,
             compaction=compaction,
+            diff=diff,
         )
 
     def _failure(self, exc: OutOfSpace) -> dict:
@@ -517,6 +605,52 @@ class Executor:
             "live": self._live_names(),
             "message": message,
             "layout": self.alloc.layout(self.handles),
+        }
+
+    def _diff_report(self) -> dict | None:
+        """Summarize device-dump verification in op execution order."""
+        if not self.plan.dumps:
+            return None
+        checked = {record["name"] for record in self.diff_results}
+        results: list[dict] = []
+        # Walk the plan in op order so the report mirrors execution order.
+        for op in self.plan.ops:
+            spec = self.dump_specs.get(op.name)
+            if spec is None:
+                continue
+            record = next(
+                (item for item in self.diff_results if item["name"] == op.name),
+                None,
+            )
+            if record is not None:
+                results.append(record)
+            else:
+                # Never produced (typically an earlier op ran out of capacity).
+                results.append(
+                    {
+                        "name": op.name,
+                        "step": None,
+                        "status": "not_executed",
+                        "length": spec.length,
+                    }
+                )
+        if self.first_diff is not None:
+            verdict = "mismatch"
+        elif checked == set(self.dump_specs):
+            verdict = "match"
+        else:
+            verdict = "incomplete"
+        return {
+            "verdict": verdict,
+            "first_diff": self.first_diff,
+            "results": results,
+            "specified": len(self.dump_specs),
+            "checked": len(checked),
+            "matched": sum(1 for item in self.diff_results if item["status"] == "match"),
+            "mismatched": sum(
+                1 for item in self.diff_results if item["status"] == "mismatch"
+            ),
+            "not_executed": len(self.dump_specs) - len(checked),
         }
 
     def _finish(self, failure: dict | None) -> dict:
@@ -578,6 +712,7 @@ class Executor:
             },
             "layout": self.alloc.layout(self.handles),
             "warnings": self.warnings,
+            "diff_check": self._diff_report(),
         }
 
 
@@ -586,6 +721,7 @@ def execute_plan(plan: Plan) -> dict:
     try:
         result = executor.run()
     finally:
+        executor.word_view.release()
         executor.alloc.buffer = array("f")
     if result["stats"]["overflow_values"]:
         result["warnings"].append(

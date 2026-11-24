@@ -20,6 +20,21 @@
       inputs: "a: 1, 2, 3, 4\nb: 10, 20, 30, 40",
       ops: "c = add(a, b)",
       outputs: "c",
+      // c never gets produced (run stops on out-of-space): shown as 未执行.
+      dumps: "c: 40b00000 41300000 41a80000 42280000",
+    },
+    diff: {
+      capacity: "12",
+      inputs: "x: 1, -2, 3, -4",
+      ops: "v = slice(x, 1, 4)\nr = relu(v)",
+      outputs: "r",
+      // v is consumed immediately and its storage is reclaimed, yet it is
+      // still checkable. The last word of r is flipped on purpose to show
+      // the first bit-level divergence; replace 00000001 with 00000000 for
+      // an all-match run.
+      dumps:
+        "v: c0000000 40400000 c0800000\n" +
+        "r: 00000000 40400000 00000001",
     },
   };
 
@@ -53,6 +68,7 @@
     $("inputs").value = preset.inputs;
     $("ops").value = preset.ops;
     $("outputs").value = preset.outputs;
+    $("dumps").value = preset.dumps || "";
     clearErrors();
     setStatus("");
   }
@@ -84,6 +100,7 @@
       inputs: $("inputs").value,
       ops: $("ops").value,
       outputs: $("outputs").value,
+      dumps: $("dumps").value,
     };
   }
 
@@ -143,6 +160,7 @@
     renderStats(data);
     renderPeak(data);
     renderFailure(data);
+    renderDiff(data);
     renderOutputs(data);
     renderLayout(data);
     renderTimeline(data);
@@ -258,6 +276,102 @@
     row("容量", "<code>" + fmt(f.capacity) + "</code> 个元素");
     row("仍在使用", "<code>" + (f.live.length ? f.live.join(", ") : "无") + "</code>");
     if (f.compactions) row("此前整理", "<code>" + f.compactions + "</code> 次");
+  }
+
+  // Decode an 8-hex-digit float32 bit pattern for display only.
+  function hexToF32(hex) {
+    var buffer = new ArrayBuffer(4);
+    new DataView(buffer).setUint32(0, parseInt(hex, 16), false);
+    return new DataView(buffer).getFloat32(0, false);
+  }
+
+  function f32Text(hex) {
+    var value = hexToF32(hex);
+    if (Number.isNaN(value)) return "nan";
+    if (!Number.isFinite(value)) return value > 0 ? "inf" : "-inf";
+    if (Object.is(value, -0)) return "-0";
+    return String(value);
+  }
+
+  var DIFF_VERDICT = {
+    match: { label: "全部一致", cls: "ok" },
+    mismatch: { label: "存在分歧", cls: "bad" },
+    incomplete: { label: "未全部执行", cls: "warn" },
+  };
+
+  function renderDiff(data) {
+    var block = $("diff-block");
+    var report = data.diff_check;
+    if (!report) {
+      block.hidden = true;
+      return;
+    }
+    block.hidden = false;
+    var box = $("diff");
+    box.innerHTML = "";
+
+    var verdict = DIFF_VERDICT[report.verdict] || { label: report.verdict, cls: "warn" };
+    var banner = el("div", "diff-banner " + verdict.cls);
+    banner.appendChild(el("span", "badge", verdict.label));
+    var summary =
+      "指定 " + fmt(report.specified) + " 个结果 · 已核对 " + fmt(report.checked) +
+      "（一致 " + fmt(report.matched) + "，分歧 " + fmt(report.mismatched) +
+      "），未执行 " + fmt(report.not_executed);
+    if (report.verdict === "match" && report.not_executed === 0) {
+      summary = "全部指定结果均已核对且位模式完全相同。" + summary;
+    }
+    banner.appendChild(el("span", null, summary));
+    box.appendChild(banner);
+
+    if (report.first_diff) {
+      var d = report.first_diff;
+      var card = el("div", "diff-first");
+      card.appendChild(
+        el("div", "diff-first-title",
+          "首处位差异：结果 " + d.name + " 的第 " + d.index + " 个元素（第 " +
+          d.step + " 步产生）")
+      );
+      var grid = el("div", "diff-grid");
+      function side(title, bits, valueText, sideCls) {
+        var node = el("div", "diff-side " + sideCls);
+        node.appendChild(el("div", "diff-side-k", title));
+        node.appendChild(el("code", "diff-bits", bits));
+        node.appendChild(el("div", "diff-value", "≈ " + valueText));
+        return node;
+      }
+      grid.appendChild(side("模拟端", d.simulated, d.simulated_value, "sim"));
+      grid.appendChild(side("设备端", d.device, d.device_value, "dev"));
+      card.appendChild(grid);
+      box.appendChild(card);
+    }
+
+    var list = el("ul", "diff-list");
+    report.results.forEach(function (item) {
+      var li = el("li", "diff-item " + item.status);
+      var head = el("div", "diff-item-head");
+      head.appendChild(el("span", "diff-name", item.name));
+      var statusText =
+        item.status === "match" ? "一致"
+        : item.status === "mismatch" ? "分歧"
+        : "未执行";
+      head.appendChild(el("span", "diff-pill " + item.status, statusText));
+      if (item.step) head.appendChild(el("span", "diff-step", "第 " + item.step + " 步"));
+      head.appendChild(el("span", "diff-len", fmt(item.length) + " 元素"));
+      li.appendChild(head);
+      if (item.first_diff) {
+        var m = item.first_diff;
+        li.appendChild(
+          el("div", "diff-line",
+            "[" + m.index + "] 模拟 " + m.simulated + "（" +
+            f32Text(m.simulated) + "） ≠ 设备 " + m.device +
+            "（" + f32Text(m.device) + "）")
+        );
+      } else if (item.status === "not_executed") {
+        li.appendChild(el("div", "diff-line muted", "该结果未在执行过程中产生，无法核对"));
+      }
+      list.appendChild(li);
+    });
+    box.appendChild(list);
   }
 
   function renderOutputs(data) {
@@ -425,6 +539,19 @@
             "整理：搬移 " + c.moved + " 块 / " + c.moved_elements +
             " 元素，最大连续空闲 " + c.before_largest + " → " + c.after_largest)
         );
+      }
+      if (step.diff) {
+        var d = step.diff;
+        if (d.status === "match") {
+          events.appendChild(el("span", "ev diff-ok", "转储核对 " + d.name + " · 位模式一致"));
+        } else {
+          var m = d.first_diff;
+          events.appendChild(
+            el("span", "ev diff-bad",
+              "转储核对 " + d.name + " · 首差 [" + m.index + "] " +
+              m.simulated + " ≠ " + m.device)
+          );
+        }
       }
       if (events.children.length) main.appendChild(events);
       item.appendChild(main);
